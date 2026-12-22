@@ -22,6 +22,11 @@ AUTO_UPGRADES_FILE="/etc/apt/apt.conf.d/20auto-upgrades"
 TIMEZONE="Asia/Hong_Kong"
 SWAP_FILE="/swapfile"
 UFW_PORTS=(22 80 443 8443)
+INCOMPLETE_NOTICE="/etc/profile.d/98-init-incomplete.sh"
+CURRENT_STEP="启动脚本"
+FAILED_STEPS=()
+NOTICE_READY=0
+RESULT_REPORTED=0
 HOSTNAME_VALUE="${1:-}"
 NEW_USER="${2:-}"
 COMMON_PACKAGES=(
@@ -51,6 +56,93 @@ COMMON_PACKAGES=(
   unattended-upgrades
   logrotate
 )
+
+# 写一份登录提醒：没全部完成时，每次登录服务器都会看到；全部完成后自动删除。
+write_incomplete_notice() {
+  cat > "${INCOMPLETE_NOTICE}" <<EOF
+case "\$-" in
+  *i*)
+    printf '\033[1;37;41m%s\033[0m\n' " 警告：这台服务器的初始化没有全部完成 "
+    printf '\033[1;31m%s\033[0m\n' "$1" "请重新运行 debian-init.sh，全部成功后这条提醒会自动消失。"
+    ;;
+esac
+EOF
+  chmod 644 "${INCOMPLETE_NOTICE}"
+}
+
+report_failure() {
+  local detail="$1"
+  local ufw_state
+
+  RESULT_REPORTED=1
+  ufw_state="$(LC_ALL=C ufw status 2>/dev/null || true)"
+
+  printf '\n\033[1;37;41m%s\033[0m\n' " 初始化失败：没有全部完成，先不要安装节点 "
+  printf '\033[1;31m%s\033[0m\n' "${detail}"
+  if [[ "${ufw_state}" != *"Status: active"* ]]; then
+    printf '\033[1;31m%s\033[0m\n' "注意：防火墙目前没有开启。"
+  fi
+  echo "请往上翻，找到具体报错，处理后重新运行本脚本。"
+
+  if (( NOTICE_READY )); then
+    if write_incomplete_notice "${detail}"; then
+      echo "处理好之前，每次登录这台服务器都会显示提醒。"
+    fi
+  fi
+}
+
+# 脚本不管因为什么提前退出，都要说清楚停在哪一步。
+on_exit() {
+  local code=$?
+
+  trap - EXIT
+  set +e
+  if (( ! RESULT_REPORTED )); then
+    (( code != 0 )) || code=1
+    report_failure "停在这一步：${CURRENT_STEP}。它后面的步骤都没有执行。"
+  fi
+  exit "${code}"
+}
+
+# 必须成功的步骤：失败就停止，由 on_exit 报错。
+run_required() {
+  CURRENT_STEP="$1"
+  shift
+  "$@"
+}
+
+# 互不依赖的步骤：失败就记下来，继续做后面的，避免一步出错连防火墙都没配。
+# 放在子 shell 里单独执行，并且不能写成 if 或 ||，否则 set -e 在函数里会失效。
+run_step() {
+  local code
+
+  CURRENT_STEP="$1"
+  shift
+  set +e
+  (
+    set -e
+    "$@"
+  )
+  code=$?
+  set -e
+
+  if (( code == 130 )); then
+    exit 130
+  fi
+  if (( code != 0 )); then
+    FAILED_STEPS+=("${CURRENT_STEP}")
+    printf '\033[1;31m%s\033[0m\n' "失败：${CURRENT_STEP}（错误码 ${code}），先继续后面的步骤。"
+  fi
+}
+
+# 不只看命令有没有报错，也看关键项目是不是真的生效了。
+verify_swap() { [[ -n "$(swapon --noheadings --show=NAME)" ]]; }
+verify_color_prompt() { [[ -s "${PROFILE_SCRIPT}" ]]; }
+verify_ufw() { [[ "$(LC_ALL=C ufw status)" == *"Status: active"* ]]; }
+verify_fail2ban() {
+  sleep 2
+  systemctl is-active --quiet fail2ban
+}
 
 require_root() {
   if [[ "${EUID}" -ne 0 ]]; then
@@ -333,6 +425,14 @@ ensure_swap_fstab_entry() {
   fi
 }
 
+swap_file_on_btrfs() {
+  [[ "$(stat -f -c %T "$(dirname "${SWAP_FILE}")")" == "btrfs" ]]
+}
+
+swap_file_has_nocow() {
+  [[ "$(lsattr -d "${SWAP_FILE}" 2>/dev/null | awk '{print $1}')" == *C* ]]
+}
+
 configure_swap() {
   local swap_size_mb
 
@@ -343,9 +443,20 @@ configure_swap() {
 
   swap_size_mb="$(calculate_swap_size_mb)"
 
+  # btrfs 上的 swap 文件必须关闭写时复制，而且只能在文件为空时设置，所以不合要求的旧文件要重建。
+  if [[ -f "${SWAP_FILE}" ]] && swap_file_on_btrfs && ! swap_file_has_nocow; then
+    echo "${SWAP_FILE} 不符合 btrfs 的 swap 要求且未启用，删除后重建。"
+    rm -f "${SWAP_FILE}"
+  fi
+
   if [[ -f "${SWAP_FILE}" ]]; then
     chmod 600 "${SWAP_FILE}"
   else
+    if swap_file_on_btrfs; then
+      truncate -s 0 "${SWAP_FILE}"
+      chattr +C "${SWAP_FILE}"
+    fi
+
     if command -v fallocate >/dev/null 2>&1; then
       if ! fallocate -l "${swap_size_mb}M" "${SWAP_FILE}"; then
         dd if=/dev/zero of="${SWAP_FILE}" bs=1M count="${swap_size_mb}" status=progress
@@ -431,7 +542,8 @@ configure_time_sync() {
     return
   fi
 
-  echo "未发现可用的时间同步服务，跳过时间同步服务配置。"
+  echo "未发现可用的时间同步服务。"
+  return 1
 }
 
 configure_log_limits() {
@@ -524,29 +636,56 @@ print_post_checks() {
 }
 
 main() {
-  require_root
-  ensure_debian_like
-  prompt_hostname_if_needed
-  prompt_admin_user_if_needed
-  validate_admin_user
-  configure_hostname
-  ensure_user_exists
-  ensure_user_in_sudo_group
-  ensure_common_packages
-  configure_timezone
-  configure_ssh_login_policy
-  configure_swap
-  configure_sysctl
-  configure_bbr
-  configure_auto_updates
-  configure_time_sync
-  configure_log_limits
-  configure_file_limits
-  configure_color_prompt
-  configure_vim
-  configure_ufw
-  configure_fail2ban
-  reload_sshd
+  trap on_exit EXIT
+
+  run_required "检查 root 权限" require_root
+  run_required "检查系统版本" ensure_debian_like
+  run_required "输入主机名" prompt_hostname_if_needed
+  run_required "输入管理员用户名" prompt_admin_user_if_needed
+  run_required "检查管理员用户名" validate_admin_user
+
+  # 先写提醒，这样中途断线、看不到报错时，下次登录也能知道没做完。
+  run_required "写入未完成提醒" write_incomplete_notice "初始化中途中断，或者还在运行。"
+  NOTICE_READY=1
+
+  run_required "设置主机名" configure_hostname
+  run_required "创建管理员用户" ensure_user_exists
+  run_required "把管理员加入 sudo 组" ensure_user_in_sudo_group
+  run_required "安装常用软件" ensure_common_packages
+  run_required "写入 SSH 登录规则" configure_ssh_login_policy
+
+  run_step "设置时区" configure_timezone
+  run_step "配置 swap" configure_swap
+  run_step "写入系统参数" configure_sysctl
+  run_step "开启 BBR" configure_bbr
+  run_step "启用自动安全更新" configure_auto_updates
+  run_step "配置时间同步" configure_time_sync
+  run_step "限制日志占用" configure_log_limits
+  run_step "提升文件句柄上限" configure_file_limits
+  run_step "配置彩色提示符" configure_color_prompt
+  run_step "配置 Vim" configure_vim
+  run_step "配置防火墙" configure_ufw
+  run_step "配置 fail2ban" configure_fail2ban
+  run_step "重启 SSH" reload_sshd
+
+  print_post_checks
+
+  run_step "核对 swap 已启用" verify_swap
+  run_step "核对彩色提示符已写入" verify_color_prompt
+  run_step "核对防火墙已开启" verify_ufw
+  run_step "核对 fail2ban 在运行" verify_fail2ban
+
+  # 结论放在最后，保证最后一屏就能看到成功还是失败。
+  if (( ${#FAILED_STEPS[@]} > 0 )); then
+    local failed_list
+    failed_list="$(printf '%s、' "${FAILED_STEPS[@]}")"
+    report_failure "失败的步骤：${failed_list%、}"
+    exit 1
+  fi
+
+  CURRENT_STEP="清除未完成提醒"
+  rm -f "${INCOMPLETE_NOTICE}"
+  RESULT_REPORTED=1
 
   echo
   echo "完成："
@@ -569,8 +708,7 @@ main() {
   echo "17. 常用软件已安装: ${COMMON_PACKAGES[*]}"
   echo
   echo "建议你现在新开一个终端，验证 ${NEW_USER} 登录、彩色提示符和 vim 配置是否符合习惯。"
-
-  print_post_checks
+  printf '\n\033[1;37;42m%s\033[0m\n' " 初始化全部完成，没有失败的步骤 "
 }
 
 main "$@"
