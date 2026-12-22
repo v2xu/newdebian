@@ -578,28 +578,47 @@ EOF
   echo "已启用 unattended-upgrades。"
 }
 
+# 启用机器上已有的对时程序。返回 0：已启用；1：有程序但启用失败；2：一个都没有。
+enable_time_sync_service() {
+  local service
+  local found=0
+
+  for service in systemd-timesyncd chrony ntpsec ntp openntpd; do
+    if ! systemctl cat "${service}.service" >/dev/null 2>&1; then
+      continue
+    fi
+
+    found=1
+    if systemctl enable --now "${service}" >/dev/null 2>&1; then
+      echo "已启用 ${service}。"
+      return 0
+    fi
+    echo "${service} 已安装，但启用失败。"
+  done
+
+  if (( found )); then
+    return 1
+  fi
+  return 2
+}
+
 configure_time_sync() {
-  if command -v timedatectl >/dev/null 2>&1; then
-    timedatectl set-ntp true || true
+  local result=0
+
+  enable_time_sync_service || result=$?
+
+  # 精简系统可能没带对时程序，这时才安装；已有程序的机器不动，避免互相替换。
+  if (( result == 2 )); then
+    echo "没有检测到时间同步程序，正在安装 systemd-timesyncd。"
+    apt-get install -y systemd-timesyncd
+    result=0
+    enable_time_sync_service || result=$?
   fi
 
-  if systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
-    echo "已启用 systemd-timesyncd。"
-    return
+  if (( result != 0 )); then
+    echo "时间同步没有启用成功。"
+    return 1
   fi
-
-  if systemctl enable --now chrony >/dev/null 2>&1; then
-    echo "已启用 chrony。"
-    return
-  fi
-
-  if systemctl enable --now ntpsec >/dev/null 2>&1; then
-    echo "已启用 ntpsec。"
-    return
-  fi
-
-  echo "未发现可用的时间同步服务。"
-  return 1
 }
 
 configure_log_limits() {
