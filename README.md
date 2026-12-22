@@ -1,11 +1,14 @@
 # newdebian
 
-这是一个用于 Debian 服务器初始化的本地仓库，当前包含通用初始化脚本：
+这是一个用于 Debian 服务器初始化的仓库，包含这些脚本：
 
-- `debian-init.sh`
+- `debian-init.sh`：新机器初始化
+- `debian-upgrade.sh`：把 Debian 12 升级到 13
+- `install-xray-node.sh`：安装节点
 
-脚本会处理这些基础项：
+初始化脚本会处理这些基础项：
 
+- 从 Debian 官方源查询最新正式版，并跟本机比较；版本旧时先提醒，由你决定是否继续
 - 设置主机名并同步 `/etc/hosts`
 - 创建你指定的管理用户
 - 禁止 `root` 通过 SSH 登录
@@ -91,6 +94,45 @@ ss -tulpn
 ```
 
 确认无误后，再放弃继续使用 `root` 远程登录。
+
+## 跨代升级
+
+新机器或没有重要数据的机器，直接在商家后台重装成最新版更省事。只有不方便重装的机器才用这个脚本。
+
+目前只支持 Debian 12 升 13。官方不支持跳级，更旧的系统建议重装。
+
+> 这个脚本还没有在真实服务器上跑过。先用一台可以随时重装的测试机试通，再用到正式机器上。
+
+### 1. 先检查，不做改动
+
+```bash
+wget -O debian-upgrade.sh https://raw.githubusercontent.com/v2xu/newdebian/main/debian-upgrade.sh
+bash debian-upgrade.sh --check
+```
+
+### 2. 准备退路
+
+- 在商家后台做好快照或完整备份
+- 试一次商家后台的控制台（VNC），确认能登录
+
+### 3. 开始升级
+
+在 `tmux` 里运行，断线后升级也不会中断：
+
+```bash
+tmux new -s upgrade
+bash debian-upgrade.sh
+```
+
+断线后重新登录，运行 `tmux attach -t upgrade` 就能接回来。
+
+脚本会先列出要删除的软件和需要的空间，你确认后才开始升级。中途出错时先不要重启，处理好报错后重新运行脚本，会接着做。
+
+第三方软件源会停用，升级后要自己加回来。原文件和系统配置备份在 `/root/debian-upgrade-backup-时间` 里。
+
+### 4. 重启和验收
+
+脚本提示可以重启后，运行 `reboot`。重新登录后再运行一次 `bash debian-upgrade.sh`，检查服务、防火墙和 Docker 容器是否正常。最后还要自己实际用一下网站或节点。
 
 ## 安装节点
 

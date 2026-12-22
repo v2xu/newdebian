@@ -27,6 +27,8 @@ CURRENT_STEP="启动脚本"
 FAILED_STEPS=()
 NOTICE_READY=0
 RESULT_REPORTED=0
+DEBIAN_RELEASE_URL="https://deb.debian.org/debian/dists/stable/Release"
+VERSION_NOTE=""
 HOSTNAME_VALUE="${1:-}"
 NEW_USER="${2:-}"
 COMMON_PACKAGES=(
@@ -160,6 +162,60 @@ ensure_debian_like() {
   # 这份脚本先按 Debian / Ubuntu 系来写，避免在别的发行版上误操作 ssh 配置。
   if ! grep -Eq '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release; then
     echo "当前系统不是 Debian / Ubuntu 系，已停止。"
+    exit 1
+  fi
+}
+
+download_text() {
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --silent --show-error --location --max-time 20 "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --quiet --tries=2 --timeout=20 -O - "$1"
+  else
+    echo "系统里没有 curl 或 wget。" >&2
+    return 1
+  fi
+}
+
+# 从 Debian 官方源查当前正式版，再跟本机比较；这里只检查，不做跨代升级。
+check_debian_version() {
+  local os_id local_version release_info latest_version latest_codename answer
+
+  os_id="$(. /etc/os-release && printf '%s' "${ID:-}")"
+  if [[ "${os_id}" != "debian" ]]; then
+    VERSION_NOTE="当前系统不是 Debian（${os_id:-未知}），没有检查 Debian 版本。"
+    echo "${VERSION_NOTE}"
+    return
+  fi
+
+  local_version="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+  release_info="$(download_text "${DEBIAN_RELEASE_URL}" || true)"
+  latest_version="$(sed -n 's/^Version:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<< "${release_info}")"
+  latest_codename="$(sed -n 's/^Codename:[[:space:]]*\([a-z][a-z]*\).*/\1/p' <<< "${release_info}")"
+
+  if [[ ! "${latest_version}" =~ ^[0-9]+$ || -z "${latest_codename}" ]]; then
+    VERSION_NOTE="没能从 Debian 官方源查到最新版本，不能判断本机（Debian ${local_version:-版本未知}）是不是最新。"
+    printf '\033[1;33m%s\033[0m\n' "${VERSION_NOTE}"
+    return
+  fi
+
+  if [[ ! "${local_version}" =~ ^[0-9]+$ ]] || (( local_version > latest_version )); then
+    VERSION_NOTE="本机可能是 Debian 测试版（${local_version:-没有版本号}），当前最新正式版是 Debian ${latest_version}（${latest_codename}）。"
+  elif (( local_version == latest_version )); then
+    VERSION_NOTE="本机是 Debian ${local_version}，已是最新正式版，不需要跨代升级。"
+    echo "${VERSION_NOTE}"
+    return
+  else
+    VERSION_NOTE="本机是 Debian ${local_version}，当前最新正式版是 Debian ${latest_version}（${latest_codename}）。"
+  fi
+
+  printf '\033[1;33m%s\033[0m\n' "${VERSION_NOTE}"
+  echo "新机器建议先在商家后台重装成 Debian ${latest_version}，再运行本脚本。"
+  echo "有数据、不方便重装的机器，请看 README 里的「跨代升级」。"
+  read -r -p "仍然要在当前系统上继续初始化吗？输入 y 继续，直接回车停止: " answer || answer=""
+  if [[ "${answer}" != "y" && "${answer}" != "Y" ]]; then
+    RESULT_REPORTED=1
+    echo "已停止，这次没有做任何改动。"
     exit 1
   fi
 }
@@ -610,6 +666,9 @@ print_post_checks() {
   echo
   echo "========== 自检信息 =========="
   echo
+  echo "[Debian 版本]"
+  echo "${VERSION_NOTE}"
+  echo
   echo "[当前时间]"
   timedatectl 2>/dev/null || date
   echo
@@ -639,7 +698,8 @@ main() {
   trap on_exit EXIT
 
   run_required "检查 root 权限" require_root
-  run_required "检查系统版本" ensure_debian_like
+  run_required "检查系统类型" ensure_debian_like
+  run_required "检查 Debian 版本" check_debian_version
   run_required "输入主机名" prompt_hostname_if_needed
   run_required "输入管理员用户名" prompt_admin_user_if_needed
   run_required "检查管理员用户名" validate_admin_user
