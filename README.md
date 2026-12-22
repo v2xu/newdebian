@@ -19,6 +19,7 @@
 - 设置香港时区
 - 创建 `swap`
 - 写入温和型 `sysctl`
+- 开启 `BBR`（系统不支持时自动跳过）
 - 启用自动安全更新
 - 配置时间同步
 - 限制 `journald` 日志占用
@@ -88,9 +89,19 @@ ss -tulpn
 
 确认无误后，再放弃继续使用 `root` 远程登录。
 
+## 安装节点
+
+用 `root` 登录服务器，依次执行：
+
+```bash
+wget -O install-xray-node.sh https://raw.githubusercontent.com/v2xu/newdebian/main/install-xray-node.sh
+bash install-xray-node.sh
+```
+
+按提示输入即可，需要有下载账号。
+
 ## 注意事项
 
 - 当前脚本默认只允许你创建的管理员用户通过 SSH 登录
 - 如果以后还要增加别的运维用户，需要同步修改 SSH 的 `AllowUsers`
-- 当前脚本是通用初始化脚本，不包含节点专用的 `BBR` 或 SSPANEL 节点部署逻辑
-- 节点相关脚本建议单独维护
+- `debian-init.sh` 是通用初始化脚本，不包含节点部署；安装节点请用 `install-xray-node.sh`

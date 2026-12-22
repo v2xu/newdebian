@@ -9,6 +9,8 @@ PROFILE_SCRIPT="/etc/profile.d/99-custom-shell.sh"
 VIM_LOCAL_CONFIG="/etc/vim/vimrc.local"
 FAIL2BAN_LOCAL="/etc/fail2ban/jail.local"
 SYSCTL_FILE="/etc/sysctl.d/99-custom.conf"
+BBR_SYSCTL_FILE="/etc/sysctl.d/99-bbr.conf"
+BBR_MODULE_FILE="/etc/modules-load.d/bbr.conf"
 JOURNALD_DROPIN_DIR="/etc/systemd/journald.conf.d"
 JOURNALD_DROPIN_FILE="${JOURNALD_DROPIN_DIR}/99-custom.conf"
 LIMITS_FILE="/etc/security/limits.d/99-custom.conf"
@@ -378,6 +380,26 @@ EOF
   echo "已写入 ${SYSCTL_FILE}。"
 }
 
+configure_bbr() {
+  # 使用系统自带内核的 BBR，不更换内核；不支持时跳过，不影响其他初始化。
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+
+  if ! sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
+    echo "当前系统无法开启 BBR，已跳过。"
+    return
+  fi
+
+  sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+
+  echo "tcp_bbr" > "${BBR_MODULE_FILE}"
+  cat > "${BBR_SYSCTL_FILE}" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+
+  echo "已开启 BBR，并写入 ${BBR_SYSCTL_FILE}。"
+}
+
 configure_auto_updates() {
   cat > "${AUTO_UPGRADES_FILE}" <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -491,6 +513,9 @@ print_post_checks() {
   echo "[swap 状态]"
   swapon --show || true
   echo
+  echo "[TCP 拥塞控制，显示 bbr 表示已开启]"
+  sysctl -n net.ipv4.tcp_congestion_control || true
+  echo
   echo "[文件句柄限制]"
   ulimit -n || true
   echo
@@ -512,6 +537,7 @@ main() {
   configure_ssh_login_policy
   configure_swap
   configure_sysctl
+  configure_bbr
   configure_auto_updates
   configure_time_sync
   configure_log_limits

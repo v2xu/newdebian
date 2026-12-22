@@ -8,7 +8,7 @@ TEMPLATE_TAR_NAME="xray-node-template.tar.gz"
 DEPLOY_ROOT="/var/www/xray"
 CONFIG_FILE="${DEPLOY_ROOT}/config/config.yml"
 COMPOSE_FILE="${DEPLOY_ROOT}/docker-compose.yml"
-CONTAINER_NAME="ustc"
+CONTAINER_NAME=""
 IMAGE_NAME="v2xu/xrayr-reality:latest"
 TMP_DIR=""
 DOWNLOAD_USERNAME=""
@@ -49,6 +49,20 @@ ensure_debian_like() {
 
   if ! grep -Eq '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release; then
     echo "当前系统不是 Debian / Ubuntu 系，已停止。"
+    exit 1
+  fi
+}
+
+check_port_443() {
+  local listeners
+
+  # 重装时 XrayR 自己占用不算冲突。
+  listeners="$(run_as_root ss -H -ltnp 'sport = :443')"
+  listeners="$(printf '%s\n' "${listeners}" | grep -v '"XrayR"' || true)"
+
+  if [[ -n "${listeners}" ]]; then
+    echo "所需端口已被其他程序占用，已停止，未做任何改动："
+    echo "${listeners}"
     exit 1
   fi
 }
@@ -285,11 +299,15 @@ show_result() {
   "sni": "www.apple.com",
   "fp": "chrome",
   "flow": "xtls-rprx-vision",
-  "offset_port_node": "8443",
+  "offset_port_node": "443",
   "network": "tcp",
   "enable_vless": "1"
 }
 EOF
+  echo
+  echo "面板保存后，执行下面的命令重启节点并检查监听:"
+  echo "cd ${DEPLOY_ROOT} && ${COMPOSE_BIN} restart"
+  echo "ss -ltnp 'sport = :443'"
   echo
   echo "部署目录: ${DEPLOY_ROOT}"
   echo "配置文件: ${CONFIG_FILE}"
@@ -298,6 +316,7 @@ EOF
 main() {
   ensure_debian_like
   require_sudo_if_needed
+  check_port_443
   prompt_inputs
   make_tmp_dir
   ensure_packages
